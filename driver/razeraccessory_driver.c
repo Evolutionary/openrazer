@@ -15,6 +15,8 @@
 #include "razercommon.h"
 #include "razerchromacommon.h"
 
+#define RAZER_KBD_PAIR_SCAN_DELAY_MS 10200
+
 /*
  * Version Information
  */
@@ -2455,7 +2457,40 @@ static ssize_t razer_attr_read_channel6_led_brightness(struct device *dev, struc
 }
 
 /**
+ * Delayed work handler for Mouse Dock V2 Pro keyboard pairing (Slot 1).
+ *
+ * Keyboard pairing on the Mouse Dock V2 Pro runs a 10.0-second RF discovery
+ * scan after 0x00:0x46 [0x01] (tx=0x80) before accepting 0x00:0x41 [0x01, pid]
+ * (tx=0x80) to commit pairing.
+ */
+static void razer_accessory_pair_work_handler(struct work_struct *work)
+{
+    struct razer_accessory_device *device = container_of(to_delayed_work(work), struct razer_accessory_device, pair_work);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+    unsigned short pid = READ_ONCE(device->pending_pair_pid);
+    int err;
+
+    if (!pid)
+        return;
+
+    WRITE_ONCE(device->pending_pair_pid, 0);
+
+    request = razer_chroma_misc_set_hyperpolling_wireless_dongle_pair_step2(pid);
+    request.transaction_id.id = 0x80;
+
+    err = razer_send_payload(device, &request, &response);
+    if (err)
+        hid_warn(device->hdev, "razeraccessory: delayed keyboard pair step 2 for PID 0x%04X failed (%d)\n", pid, err);
+}
+
+/**
  * Write device file "hyperpolling_wireless_dongle_pair"
+ *
+ * On the Mouse Dock V2 Pro (1532:00F1), mice pair into Slot 0 immediately
+ * using tx=0x1F, while HyperSpeed keyboards (PID 0x0200-0x02FF) pair into
+ * Slot 1 using tx=0x80 with a 10-second RF discovery scan between step 1
+ * (0x00:0x46) and step 2 (0x00:0x41).
  */
 static ssize_t razer_attr_write_hyperpolling_wireless_dongle_pair(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
 {
@@ -2463,29 +2498,48 @@ static ssize_t razer_attr_write_hyperpolling_wireless_dongle_pair(struct device 
     struct razer_report request = {0};
     struct razer_report response = {0};
     unsigned short pid;
-    int err;
+    int err = 0;
 
     err = kstrtou16(buf, 0, &pid);
     if (err < 0)
         return err;
 
-    // Step 1: Put in pairing mode
+    mutex_lock(&device->pair_lock);
+    cancel_delayed_work_sync(&device->pair_work);
+    WRITE_ONCE(device->pending_pair_pid, 0);
+
+    if (device->usb_pid == USB_DEVICE_ID_RAZER_MOUSE_DOCK_V2_PRO && pid >= 0x0200 && pid <= 0x02FF) {
+        // Step 1: Start 10s RF discovery scan on Slot 1 (Keyboard, tx=0x80)
+        request = razer_chroma_misc_set_hyperpolling_wireless_dongle_pair_step1(0x01);
+        request.transaction_id.id = 0x80;
+
+        err = razer_send_payload(device, &request, &response);
+        if (err)
+            goto out_unlock;
+
+        // Step 2: Commit pairing once the 10s discovery scan finishes
+        WRITE_ONCE(device->pending_pair_pid, pid);
+        schedule_delayed_work(&device->pair_work, msecs_to_jiffies(RAZER_KBD_PAIR_SCAN_DELAY_MS));
+        goto out_unlock;
+    }
+
+    // Step 1: Put in pairing mode (Slot 0 / Mouse, tx=0x1F)
     request = razer_chroma_misc_set_hyperpolling_wireless_dongle_pair_step1(0x01);
     request.transaction_id.id = 0x1F;
 
     err = razer_send_payload(device, &request, &response);
     if (err)
-        return err;
+        goto out_unlock;
 
     // Step 2: Pair with PID
     request = razer_chroma_misc_set_hyperpolling_wireless_dongle_pair_step2(pid);
     request.transaction_id.id = 0x1F;
 
     err = razer_send_payload(device, &request, &response);
-    if (err)
-        return err;
 
-    return count;
+out_unlock:
+    mutex_unlock(&device->pair_lock);
+    return err ? err : count;
 }
 
 /**
@@ -2503,10 +2557,15 @@ static ssize_t razer_attr_write_hyperpolling_wireless_dongle_unpair(struct devic
     if (err < 0)
         return err;
 
+    mutex_lock(&device->pair_lock);
+    cancel_delayed_work_sync(&device->pair_work);
+    WRITE_ONCE(device->pending_pair_pid, 0);
+
     request = razer_chroma_misc_set_hyperpolling_wireless_dongle_unpair(pid);
     request.transaction_id.id = 0xFF;
 
     err = razer_send_payload(device, &request, &response);
+    mutex_unlock(&device->pair_lock);
     if (err)
         return err;
 
@@ -2632,8 +2691,11 @@ static void razer_accessory_init(struct razer_accessory_device *dev, struct usb_
     struct usb_device *usb_dev = interface_to_usbdev(intf);
     unsigned int rand_serial = 0;
 
-    // Initialise mutex
+    // Initialise mutex and delayed pairing work
     mutex_init(&dev->lock);
+    mutex_init(&dev->pair_lock);
+    INIT_DELAYED_WORK(&dev->pair_work, razer_accessory_pair_work_handler);
+    dev->pending_pair_pid = 0;
     // Setup values
     dev->hdev = hdev;
     dev->usb_dev = usb_dev;
@@ -3230,6 +3292,8 @@ static void razer_accessory_disconnect(struct hid_device *hdev)
             break;
         }
     }
+
+    cancel_delayed_work_sync(&dev->pair_work);
 
     hid_hw_stop(hdev);
 

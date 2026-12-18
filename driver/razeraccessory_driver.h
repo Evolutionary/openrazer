@@ -6,6 +6,8 @@
 #ifndef __HID_RAZER_ACCESSORY_H
 #define __HID_RAZER_ACCESSORY_H
 
+#include <linux/workqueue.h>
+
 #define USB_DEVICE_ID_RAZER_FIREFLY_HYPERFLUX 0x0068
 #define USB_DEVICE_ID_RAZER_MOUSE_DOCK 0x007E
 #define USB_DEVICE_ID_RAZER_MOUSE_DOCK_PRO 0x00A4
@@ -45,12 +47,16 @@ struct razer_accessory_device {
     struct usb_device *usb_dev; // TODO: remove usages, replace with hdev
     struct input_dev *input;
     struct mutex lock;
+    struct mutex pair_lock;
     unsigned char usb_interface_protocol;
 
     unsigned short usb_vid;
     unsigned short usb_pid;
 
     unsigned char saved_brightness;
+
+    struct delayed_work pair_work;
+    unsigned short pending_pair_pid;
 
     char serial[23];
 };
